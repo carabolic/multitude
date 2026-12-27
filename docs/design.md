@@ -1,6 +1,6 @@
 # Multitude: core ideas and proposed design
 
-Status: **draft for discussion**. Nothing here is implemented. Background in [research.md](research.md).
+Status: direction agreed; the core kernel (section 3) is implemented in [`multitude-core`](../crates/multitude-core), everything else is design. Background in [research.md](research.md).
 
 ## 1. The idea in one paragraph
 
@@ -11,6 +11,10 @@ plan as a pure function of position. *Solve at compile time, split at run time.*
     model.mtd -> parse/type -> analyse -> solve -> plan (small file) -> worker 0..N -> Arrow -> Parquet, CSV, ...
                                   |
                                   +-> row counts, sizes, conflicts, explain
+
+**Models never require compiling Rust.** "Compiler" here means the `multitude` program reading a text file and writing a plan, which takes no
+toolchain and should feel instant. The same prebuilt binary runs every model, by evaluating the plan in batches so that interpretation costs little per row. This is
+the opposite of Myriad, which generated C++ that had to be built for every change.
 
 ## 2. The determinism contract
 
@@ -29,33 +33,39 @@ Thread count, node count, chunk size, output format, OS and CPU must not matter.
 
 Queries without a total order (`LIMIT` without `ORDER BY`) can still differ. That is the engine's behaviour, not ours.
 
-## 3. The central primitive: the quota tree
+## 3. The central primitives: exact quotas
 
 Most hard requirements reduce to one question: *N rows must contain exactly these counts per category; which category is row i, and what precedes it?*
+Two structures answer it, both without communication between workers.
 
-Take a vector of exact counts per cell (the quota). Halve the row range recursively, and at each node draw how the
-counts divide between left and right from a multivariate hypergeometric distribution seeded by the node. At a leaf (about 1000
-rows) shuffle the remaining cells. Every worker computes the same splits, so there is no communication and the totals are exact by construction.
+**`Quota`: a keyed permutation over consecutive ranges.** Shuffle the row number with a bijection on `0..N`, then see which category's range it falls in.
 
-| Operation | Gives us |
+**`QuotaTree`: when running totals are needed.** Halve the row range recursively. At each node, draw how the counts divide
+between left and right from a multivariate hypergeometric distribution keyed by the node, as KaGen does. At a leaf (256 rows) shuffle the remaining classes. Every worker derives the same splits.
+
+| Question | Gives us | Structure |
+|---|---|---|
+| category of row *i* | exact histograms | `Quota` |
+| *j*-th row in category *c* | "pick a customer in the EU" without sorting | `Quota` |
+| total before row *i* | first child ID of a parent: dense keys without holes | `QuotaTree` |
+| row containing position *p* | the parent of any child, so children are generated independently | `QuotaTree` |
+| overall totals | exact row counts before generating anything | both |
+
+### Measured
+One thread, 1.5 billion rows (TPC-H orders at scale factor 1000), run `cargo run --release --example speed`. Figures are from a shared cloud machine and rough.
+
+| Operation | Time |
 |---|---|
-| `cell(i)` | the category of any row |
-| `prefix(i)` | first child ID of parent *i*: dense foreign keys without holes |
-| inverse of `prefix` | the parent of any child, so children can be generated independently |
-| `select(c, j)` | the *j*-th row in category *c*: "pick a customer in the EU" without sorting |
-| totals | exact row counts before generating anything |
+| random value for a row | 4 ns |
+| permutation, either direction | 25 ns |
+| category of a row, or row of a category | 25-30 ns |
+| tree: scanning parents in order | 12 ns per row |
+| tree: parent of a *random* child | 30 us; 12 us with a 65,536-node index; about 1 us when the index covers all leaves (1.5 M rows) |
 
-### Evidence so far
-A throwaway Rust spike (20,000,123 parents, fan-out 1 to 7, 80,000,501 children):
+Scans and category-based references are fast. **Random parent lookup in a very large fan-out remains slow.** Generating children in order never needs it; a
+table such as "returns" that references random order items does. Options are a larger index, generating returns alongside items, or sorting lookups within a batch. Decide when a model needs it.
 
-- Output was identical for 1, 3, 4 and 7 partitions, and quotas were met exactly.
-- 2000 of 2000 random `prefix`/inverse round trips and `select` lookups were correct.
-- Category assignment ran at about 215 M rows/s on one thread in sequential scan. This covers the assignment only, not values or output.
-- Random access took about 80 µs uncached. **That is too slow for per-row foreign-key lookups** as is; caching the upper tree
-  levels and faster hypergeometric sampling are needed, and unproven.
-- Leaf counts over 3000 seeds matched theory in mean (102.26 against 102.41) and were close in variance (94.5 against 90.7).
-
-Open: cost grows with the number of cells, and only up to 8 were tested. Thousands will need a hierarchy over cells.
+Open: the cost of a tree split grows with the number of classes. `Quota` does not have this problem, so classes should be limited to distinct weights.
 
 ### Aggregates
 Users mean different things by "orders should sum to X", so the language makes them say which:
@@ -76,7 +86,7 @@ depends on a referenced product. This needs one column allowed to absorb the rem
 3. **Copulas**: rank correlation between numeric columns with arbitrary marginals, one row at a time.
 4. **Functional dependencies**: derived columns.
 
-Cross-table correlation uses `select`: draw the category first, then a row within it.
+Cross-table correlation uses `Quota::select`: draw the category first, then a row within it.
 
 Exact quotas make rows slightly dependent, as when drawing cards without replacement. For studies that need independent rows, `iid` is available and loses exact totals.
 
@@ -180,8 +190,13 @@ produce a content-hashed **asset pack**. The generator then selects and varies i
 
 ## 7. Extensibility
 
-- **Native Rust crates** implement a `Primitive` trait: batch evaluation into Arrow arrays plus declared capabilities. A shared conformance suite tests determinism, declared range and distribution.
-- **WebAssembly plugins** for users who do not want to rebuild: portable and sandboxed. NaN bits and relaxed SIMD must be restricted to keep determinism.
+Extending Multitude must not require rebuilding it either:
+
+- **In the language**: named, parameterised generators composed from existing ones. This should cover most needs.
+- **WebAssembly plugins**, loaded at run time from a file named in the model: the standard way to add a new primitive, written in any language that targets it, portable and sandboxed. NaN bits and relaxed SIMD must be restricted to keep determinism.
+- **Native Rust crates** implementing a `Primitive` trait, for embedding Multitude in another program or for contributing a built-in. The only route that involves compiling.
+
+Every primitive evaluates batches into Arrow arrays and declares its capabilities. A shared conformance suite tests determinism, declared range and distribution.
 - **Asset packs** for dictionaries, models and media, pinned by hash.
 
 ## 8. The profiler (Oligos successor)
@@ -195,7 +210,7 @@ network of the strongest pairs, copula parameters and inferred string formats. S
 
 | Crate | Role |
 |---|---|
-| `multitude-core` | keys, RNG, deterministic maths, permutations, quota tree |
+| `multitude-core` | keys, RNG, deterministic maths, permutations, quotas |
 | `multitude-ir` | typed model, capabilities, analysis, solver, plan |
 | `multitude-lang` | parser, diagnostics, formatter, language server |
 | `multitude-exec` | vectorised evaluation, Arrow, sinks, scheduling |
@@ -203,7 +218,7 @@ network of the strongest pairs, copula parameters and inferred string formats. S
 
 Distribution stays simple: `multitude gen --part 3/64` needs only the plan. Wrappers for Kubernetes, Spark or a DataFusion table provider can follow.
 
-1. **Core kernel.** Keys, permutation, quota tree, deterministic maths, golden hashes across platforms. *Exit:* identical hashes everywhere, and foreign-key lookup fast enough. This is where the design is most likely to fail, so it comes first.
+1. **Core kernel** (done). Keys, permutation, quotas, deterministic maths, golden values checked in CI on Linux x86-64 and ARM64, Windows and macOS.
 2. **Thin slice.** A minimal language for two related tables, exact counts, Parquet and CSV. *Exit:* the `shop` model without correlations.
 3. **Analysis.** Capabilities, propagation, three-valued verdicts, good error messages.
 4. **Statistics.** Aggregates, joint cells, copulas. *Exit:* a TPC-H-like schema in the language, its speed compared with tpcgen-rs.
@@ -211,11 +226,16 @@ Distribution stays simple: `multitude gen --part 3/64` needs only the plan. Wrap
 
 Update streams (PDGF's change data) are deferred, but keys should reserve a version coordinate now, since adding it later would change all data.
 
-## 10. Decisions needed
+## 10. Decisions
 
-1. **Exact quotas by default, with `iid` as opt-in?** Recommended: yes. It enables exact counts and static checks.
-2. **Dedicated DSL rather than YAML?** Recommended: yes, with JSON as the interchange form.
-3. **Must a larger scale contain the smaller one** (SF 1 as a subset of SF 10)? Recommended: no. The quota tree does not provide it, and requiring it would constrain everything else.
-4. **Is bit-identical output across CPU architectures a hard requirement?** Assumed yes. It costs some speed in floating-point-heavy distributions.
-5. **PDGF material.** Multitude is Apache-2.0. Before closed-source code or designs reach this public repository, it must be clear who owns them and that they may be released. Until then this design uses published ideas only.
-6. **Crate name.** `multitude` is already published on crates.io by someone else (as is `myriad`). Either prefix the crates (`multitude-*`, if acceptable next to the existing one) or choose another name before the first release.
+Agreed:
+
+1. Exact quotas are the default; `iid` is opt-in.
+2. A dedicated language, with JSON as the interchange form. Using or changing a model never involves compiling Multitude.
+3. A larger scale factor need not contain the smaller one.
+4. Output is bit-identical across CPU architectures and operating systems.
+
+Open:
+
+5. **PDGF material.** This repository is public and Apache-2.0. No closed-source PDGF code or design goes in until the right to release it is confirmed by all rights holders. Until then the design uses published ideas only.
+6. **Crate names.** `multitude` on crates.io is an arena allocator published by Microsoft. The names `multitude-core`, `-ir`, `-lang` and `-cli` were free in December 2026. Publishing is disabled until the name is settled.
