@@ -199,34 +199,62 @@ Extending Multitude must not require rebuilding it either:
 Every primitive evaluates batches into Arrow arrays and declares its capabilities. A shared conformance suite tests determinism, declared range and distribution.
 - **Asset packs** for dictionaries, models and media, pinned by hash.
 
-## 8. The profiler (Oligos successor)
+## 8. Output: format, storage and table are separate
+
+Where data goes is **not part of the model**: the same model written as CSV on disk or as an Iceberg table on S3 is the same dataset. The target is chosen
+on the command line or in a small profile file. Three independent choices, each behind its own trait:
+
+| Layer | Question | First version | Later |
+|---|---|---|---|
+| **Format** | how do Arrow batches become bytes? | CSV, Parquet | JSON lines, Avro, ORC, Arrow IPC |
+| **Storage** | where do the bytes go? | local disk (includes any mounted file system) | S3, GCS, Azure |
+| **Table** | what makes the files one table? | plain directory | Iceberg, Delta; catalogs such as Glue |
+
+Any format works with any storage. A table layer may restrict the format, and that is checked before generating.
+
+**Writing in parallel.** Workers never talk to each other, but a table format needs exactly one commit. So output has two phases:
+
+1. `write`: each part produces files with **deterministic names** (table, part, sequence) and then a small manifest with row counts, sizes and column statistics. A file becomes visible only when complete.
+2. `commit`: runs once after all parts, verifies that every expected manifest exists and that row counts match the plan, then commits to the catalog. For plain files it writes a success marker.
+
+A failed part can simply be rerun: it overwrites its own files with the same rows. The commit is the only coordination in the system, and it only handles metadata. It must also be
+safe to repeat, so it records the run ID in the table and does nothing if that run was already committed.
+
+**Adding targets without recompiling.** Common ones are built into the released binary. Others are separate programs that receive Arrow IPC on standard input, found by name on the
+`PATH`, as Git does with subcommands. WebAssembly suits generators but not this job, because sinks need network access, credentials and vendor libraries.
+
+Existing Rust libraries to evaluate: `object_store` for storage, `parquet` and `arrow-csv` for formats, and `iceberg` with its Glue catalog crate.
+Local disk should go through the same storage interface from day one, so that object stores need no redesign: write once, no append, no rename.
+
+## 9. The profiler (Oligos successor)
 
 It reads Parquet, Arrow or a database and writes an ordinary, editable model file. Beyond Oligos: key and foreign-key discovery, fan-out histograms, functional dependencies, a dependency
 network of the strongest pairs, copula parameters and inferred string formats. Sketches (HyperLogLog, KLL) keep it to one mergeable pass.
 
 **Privacy needs an explicit stance.** Histograms and frequent values leak real data; Oligos copied catalog values straight into the spec. Suppressing rare values should be the default. Formal differential privacy is a later, separately reviewed feature.
 
-## 9. Proposed structure and order of work
+## 10. Proposed structure and order of work
 
 | Crate | Role |
 |---|---|
 | `multitude-core` | keys, RNG, deterministic maths, permutations, quotas |
 | `multitude-ir` | typed model, capabilities, analysis, solver, plan |
 | `multitude-lang` | parser, diagnostics, formatter, language server |
-| `multitude-exec` | vectorised evaluation, Arrow, sinks, scheduling |
+| `multitude-exec` | vectorised evaluation into Arrow, scheduling |
+| `multitude-io` | formats, storage, tables (section 8) |
 | `multitude-cli`, `multitude-profile` | user tools |
 
 Distribution stays simple: `multitude gen --part 3/64` needs only the plan. Wrappers for Kubernetes, Spark or a DataFusion table provider can follow.
 
 1. **Core kernel** (done). Keys, permutation, quotas, deterministic maths, golden values checked in CI on Linux x86-64 and ARM64, Windows and macOS.
-2. **Thin slice.** A minimal language for two related tables, exact counts, Parquet and CSV. *Exit:* the `shop` model without correlations.
+2. **Thin slice.** A minimal language for two related tables, exact counts, Parquet and CSV. *Exit:* the `shop` model without correlations, written through the section 8 interfaces to local disk.
 3. **Analysis.** Capabilities, propagation, three-valued verdicts, good error messages.
 4. **Statistics.** Aggregates, joint cells, copulas. *Exit:* a TPC-H-like schema in the language, its speed compared with tpcgen-rs.
 5. **Text and nested data**, then the **profiler**, then **plugins and media**.
 
 Update streams (PDGF's change data) are deferred, but keys should reserve a version coordinate now, since adding it later would change all data.
 
-## 10. Decisions
+## 11. Decisions
 
 Agreed:
 
@@ -238,4 +266,4 @@ Agreed:
 Open:
 
 5. **PDGF material.** This repository is public and Apache-2.0. No closed-source PDGF code or design goes in until the right to release it is confirmed by all rights holders. Until then the design uses published ideas only.
-6. **Crate names.** `multitude` on crates.io is an arena allocator published by Microsoft. The names `multitude-core`, `-ir`, `-lang` and `-cli` were free in December 2026. Publishing is disabled until the name is settled.
+6. **Name.** The project will be renamed and moved to a new repository, because `multitude` on crates.io is a Microsoft library. Publishing stays disabled until then.
